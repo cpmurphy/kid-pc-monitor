@@ -2,7 +2,7 @@
 
 An administrator installs the agent. The monitored Windows account runs it. That account does not need to be an administrator, and it cannot change the program files.
 
-`scripts/install_agent.ps1` always asks for the monitored account's username and creates a logon task pinned to that account (`LeastPrivilege`, interactive token). Entering the account you are signed in as is allowed. The installer warns that this is weaker: the agent is not elevated, so that account can stop the task and undo locks.
+`scripts/install_agent.ps1` always asks for the monitored account's username and creates a task pinned to that account that runs at logon and unlock (`LeastPrivilege`, interactive token). Entering the account you are signed in as is allowed. The installer warns that this is weaker: the agent is not elevated, so that account can stop the task and undo locks.
 
 ## What gets installed
 
@@ -24,7 +24,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_agent.ps1
 
 Enter `kid` when asked for the account, then the schedule and the shared secret.
 
-- Confirm the scheduled task `KidPCMonitor` runs as `COMPUTERNAME\kid` at that user's logon, `LeastPrivilege`, and that its action is `C:\ProgramData\KidPCMonitor\kid-pc-agent.exe`.
+- Confirm the scheduled task `KidPCMonitor` runs as `COMPUTERNAME\kid` at that user's logon and on workstation unlock, `LeastPrivilege`, and that its action is `C:\ProgramData\KidPCMonitor\kid-pc-agent.exe`.
 - Sign in as `kid`. The agent should start without a UAC prompt. Its log is `%LOCALAPPDATA%\KidPCMonitor\pc_control.log` in the kid's profile.
 - As `kid`, changing or deleting files in `C:\ProgramData\KidPCMonitor` should fail. Stopping the scheduled task should also fail.
 - Run the installer again as `parent` and enter `parent` as the account. It should explain the weaker self-install and ask you to confirm before creating the task.
