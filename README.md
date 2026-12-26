@@ -272,9 +272,9 @@ powershell -ExecutionPolicy Bypass -File $env:TEMP\install_agent.ps1
 
 Run the installer from an administrator account and, when prompted,
 enter the **child's Windows username**. The agent then launches in that
-child's session at their logon. Specifics:
+child's session when they sign in. Specifics:
 - The agent, `kid-pc-agent.exe`, installs to `C:\ProgramData\KidPCMonitor`. That folder is restricted to SYSTEM and Administrators (full control) and the child account (read and execute), so the child can't change or replace anything in it.
-- The scheduled task runs at the child's logon only, with `LeastPrivilege` (no UAC prompt for the kid), and starts enforcing immediately.
+- The scheduled task runs when the child signs in or unlocks the PC (unlocking brings back an agent that stopped mid-session), with `LeastPrivilege` (no UAC prompt for the kid), and starts enforcing immediately.
 - The agent writes its log and state to `%LOCALAPPDATA%\KidPCMonitor` in the child's profile. If the child has never signed in, the schedule is kept in ProgramData and applied at their first logon.
 
 You may also enter your **own** username to monitor the account you are

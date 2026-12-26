@@ -167,6 +167,10 @@ try {
     $xml = [xml](Get-AgentTaskXml 'PC\kid & co' 'C:\ProgramData\KidPCMonitor\kid-pc-agent.exe')
     Check 'user escaped' $xml.Task.Principals.Principal.UserId 'PC\kid & co'
     Check 'run level' $xml.Task.Principals.Principal.RunLevel 'LeastPrivilege'
+    Check 'logon trigger' $xml.Task.Triggers.LogonTrigger.UserId 'PC\kid & co'
+    Check 'unlock trigger' $xml.Task.Triggers.SessionStateChangeTrigger.StateChange 'SessionUnlock'
+    Check 'unlock trigger user' $xml.Task.Triggers.SessionStateChangeTrigger.UserId 'PC\kid & co'
+    Check 'a running agent is not started twice' $xml.Task.Settings.MultipleInstancesPolicy 'IgnoreNew'
 
     Write-Host "release checksums"
     $sums = Read-Checksums ("{0}  kid-pc-agent-windows-amd64.exe`n{1} *install_agent.ps1`r`nnot a line" -f ('A' * 64), ('b' * 64))
@@ -256,6 +260,58 @@ try {
             Start-Sleep -Milliseconds 50
             Check 'second update succeeds' (Invoke-Update) $true
             Check 'up-to-date agent left alone' ((Get-Item (Join-Path $InstallDir $AgentExeName)).LastWriteTimeUtc) $exeTime
+
+            # Stand-ins for Task Scheduler; the real one needs administrator rights.
+            $script:events = @()
+            $script:fakeTask = New-Object PSObject -Property @{ Triggers = @() }
+            function Get-ScheduledTask {
+                [CmdletBinding()] param([string]$TaskName)
+                if ($TaskName -eq $script:TaskName) { return $script:fakeTask }
+            }
+            function Stop-ScheduledTask {
+                [CmdletBinding()] param([string]$TaskName)
+                $script:events += 'stop'
+            }
+            function Start-ScheduledTask {
+                [CmdletBinding()] param([string]$TaskName)
+                $script:events += 'start'
+            }
+            function Set-ScheduledTask {
+                [CmdletBinding()] param([string]$TaskName, $Trigger)
+                $script:events += 'set'
+                $script:fakeTask.Triggers = @($Trigger)
+            }
+
+            Write-Host "unlock trigger added to an existing task"
+            $logon = New-ScheduledTaskTrigger -AtLogOn -User "$env:COMPUTERNAME\$env:USERNAME"
+            $script:fakeTask.Triggers = @($logon)
+            Check 'up-to-date update succeeds' (Invoke-Update) $true
+            Check 'agent not restarted' ($script:events -join ',') 'set'
+            Check 'logon trigger kept' $script:fakeTask.Triggers[0].CimClass.CimClassName 'MSFT_TaskLogonTrigger'
+            Check 'unlock trigger added' $script:fakeTask.Triggers[1].StateChange 8
+            Check 'unlock trigger enabled' $script:fakeTask.Triggers[1].Enabled $true
+            Check 'unlock trigger for the child' $script:fakeTask.Triggers[1].UserId "$env:COMPUTERNAME\$env:USERNAME"
+            Check 'next update succeeds' (Invoke-Update) $true
+            Check 'unlock trigger added only once' ($script:events -join ',') 'set'
+
+            Write-Host "failed update"
+            Write-FileAtomic (Join-Path $InstallDir 'version.txt') "v0.0.1`r`n"
+            $script:events = @()
+            $message = ''
+            $lock = [IO.File]::Open((Join-Path $InstallDir $AgentExeName), 'Open', 'Read', 'Read')
+            try {
+                Invoke-Update | Out-Null
+            } catch {
+                $message = $_.Exception.Message
+            } finally {
+                $lock.Close()
+            }
+            Check 'failure still reported' ($message -like 'Could not replace*') $true
+            Check 'agent started again' ($script:events -join ',') 'stop,start'
+            Check 'old version still recorded, so the update is retried' (Get-InstalledVersion) 'v0.0.1'
+            $script:events = @()
+            Check 'retry succeeds' (Invoke-Update) $true
+            Check 'retry restarts the agent once' ($script:events -join ',') 'stop,start'
         } finally {
             Stop-StaticServer $server
         }

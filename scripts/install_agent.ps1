@@ -21,14 +21,16 @@ With no switches it shows a menu (install / remove). It:
   - saves the daily schedule to ProgramData and to the child's profile;
   - stores the panel <-> agent shared secret (Fernet-encrypted, the same
     format an older Python agent wrote, so a replaced install keeps working);
-  - registers the KidPCMonitor logon task (replacing a Python agent's task)
-    and starts it;
+  - registers the KidPCMonitor task, which runs when the child signs in or
+    unlocks the PC (replacing a Python agent's task), and starts it;
   - keeps version.txt, a copy of this installer and update.cmd next to the
     agent, so updates need neither the repository nor Git, and offers to
     turn on automatic updates.
 
 -Update with a released agent does nothing when version.txt already names
 the latest release, so the daily automatic update does not restart the agent.
+It does add the unlock trigger to a task registered by an older installer. If
+replacing the files fails, the installed agent is started again.
 
 .PARAMETER AgentExe
 A prebuilt kid-pc-agent.exe to install instead of building one. Build it with
@@ -83,6 +85,8 @@ $ErrorActionPreference = 'Stop'
 
 $TaskName = 'KidPCMonitor'
 $AutoUpdateTaskName = 'KidPCMonitorUpdate'
+$UnlockTriggerClass = 'MSFT_TaskSessionStateChangeTrigger'
+$SessionUnlock = 8 # TASK_SESSION_UNLOCK
 $ProgramDataRoot = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }
 $InstallDir = Join-Path $ProgramDataRoot 'KidPCMonitor'
 $AgentExeName = 'kid-pc-agent.exe'
@@ -500,34 +504,44 @@ function Install-AgentFiles([string]$User, $Agent) {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Stop-AgentTask
     $dest = Join-Path $InstallDir $AgentExeName
-    for ($attempt = 1; ; $attempt++) {
-        try {
-            Copy-Item -LiteralPath $Agent.Path -Destination $dest -Force
-            break
-        } catch {
-            if ($attempt -ge 10) {
-                throw "Could not replace $dest (is the agent still running?): $($_.Exception.Message)"
+    try {
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Copy-Item -LiteralPath $Agent.Path -Destination $dest -Force
+                break
+            } catch {
+                if ($attempt -ge 10) {
+                    throw "Could not replace $dest (is the agent still running?): $($_.Exception.Message)"
+                }
+                Start-Sleep -Milliseconds 500
             }
-            Start-Sleep -Milliseconds 500
         }
-    }
-    foreach ($name in $LegacyPythonFiles) {
-        $legacy = Join-Path $InstallDir $name
-        if (Test-Path -LiteralPath $legacy) {
-            Remove-Item -LiteralPath $legacy -Recurse -Force
-            Write-Host "   Removed the Python agent's $legacy"
+        foreach ($name in $LegacyPythonFiles) {
+            $legacy = Join-Path $InstallDir $name
+            if (Test-Path -LiteralPath $legacy) {
+                Remove-Item -LiteralPath $legacy -Recurse -Force
+                Write-Host "   Removed the Python agent's $legacy"
+            }
         }
+        Write-FileAtomic (Join-Path $InstallDir 'version.txt') "$($Agent.Version)`r`n"
+        # Keep an installer next to the agent: the release's when we have it, else
+        # this one. (A running script is already parsed, so replacing it is safe.)
+        $installerSource = if ($Agent.Installer) { $Agent.Installer } else { $PSCommandPath }
+        $installerDest = Join-Path $InstallDir 'install_agent.ps1'
+        if ($installerSource -and $installerSource -ne $installerDest) {
+            Copy-Item -LiteralPath $installerSource -Destination $installerDest -Force
+        }
+        Write-FileAtomic (Join-Path $InstallDir 'update.cmd') ($UpdateCmd -replace "`r?`n", "`r`n")
+        Set-InstallDirAcl $User
+    } catch {
+        # The agent was stopped above. Without this it would stay off until the
+        # child next signs in or unlocks the PC.
+        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+            Write-Host "The install failed; starting the agent again."
+            Start-AgentTask $User
+        }
+        throw
     }
-    Write-FileAtomic (Join-Path $InstallDir 'version.txt') "$($Agent.Version)`r`n"
-    # Keep an installer next to the agent: the release's when we have it, else
-    # this one. (A running script is already parsed, so replacing it is safe.)
-    $installerSource = if ($Agent.Installer) { $Agent.Installer } else { $PSCommandPath }
-    $installerDest = Join-Path $InstallDir 'install_agent.ps1'
-    if ($installerSource -and $installerSource -ne $installerDest) {
-        Copy-Item -LiteralPath $installerSource -Destination $installerDest -Force
-    }
-    Write-FileAtomic (Join-Path $InstallDir 'update.cmd') ($UpdateCmd -replace "`r?`n", "`r`n")
-    Set-InstallDirAcl $User
     return $dest
 }
 
@@ -850,6 +864,11 @@ function Get-AgentTaskXml([string]$UserId, [string]$ExePath) {
       <Enabled>true</Enabled>
       <UserId>$user</UserId>
     </LogonTrigger>
+    <SessionStateChangeTrigger>
+      <Enabled>true</Enabled>
+      <StateChange>SessionUnlock</StateChange>
+      <UserId>$user</UserId>
+    </SessionStateChangeTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
@@ -891,6 +910,36 @@ function Get-AgentTaskXml([string]$UserId, [string]$ExePath) {
 "@
 }
 
+# A trigger for UserId unlocking the PC, which is not a logon: it brings back an
+# agent that died mid-session. While the agent runs, the task's IgnoreNew policy
+# makes it a no-op. New-ScheduledTaskTrigger cannot create this trigger type.
+function New-UnlockTrigger([string]$UserId) {
+    $class = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName $UnlockTriggerClass
+    return New-CimInstance -CimClass $class -ClientOnly -Property @{
+        Enabled     = $true
+        StateChange = [uint32]$SessionUnlock
+        UserId      = $UserId
+    }
+}
+
+# Give a task registered by an older installer the unlock trigger, keeping its
+# other triggers and settings. A failure only warns: the agent still works.
+function Add-UnlockTrigger([string]$User) {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $task) { return }
+    try {
+        $triggers = @($task.Triggers | Where-Object { $_ })
+        foreach ($t in $triggers) {
+            if ($t.CimClass.CimClassName -eq $UnlockTriggerClass -and $t.StateChange -eq $SessionUnlock) { return }
+        }
+        $triggers += New-UnlockTrigger "$env:COMPUTERNAME\$User"
+        Set-ScheduledTask -TaskName $TaskName -Trigger $triggers | Out-Null
+        Write-Host "The $TaskName task now also starts the agent when $User unlocks the PC."
+    } catch {
+        Write-Warning "Could not add the unlock trigger to the ${TaskName} task: $($_.Exception.Message)"
+    }
+}
+
 # Register the logon task for the monitored account (unelevated, in their
 # session, battery-friendly). Falls back to schtasks /xml if the cmdlets fail.
 function Register-AgentTask([string]$User, [string]$ExePath, [bool]$IsSelf) {
@@ -908,14 +957,14 @@ function Register-AgentTask([string]$User, [string]$ExePath, [bool]$IsSelf) {
 
     try {
         $action = New-ScheduledTaskAction -Execute $ExePath -WorkingDirectory $InstallDir
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
+        $triggers = @((New-ScheduledTaskTrigger -AtLogOn -User $userId), (New-UnlockTrigger $userId))
         $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -StartWhenAvailable -DontStopOnIdleEnd -RestartCount 3 `
             -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) `
             -MultipleInstances IgnoreNew
         Register-ScheduledTask -TaskName $TaskName -Description 'Kid PC Monitor - Manages computer usage time' `
-            -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+            -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Force | Out-Null
     } catch {
         Write-Warning "Register-ScheduledTask failed: $($_.Exception.Message)"
         Write-Host "Trying the XML method..."
@@ -938,7 +987,7 @@ function Register-AgentTask([string]$User, [string]$ExePath, [bool]$IsSelf) {
         return $false
     }
     Write-Host "`nTask created and verified."
-    Write-Host "   - Triggers: at logon of $User"
+    Write-Host "   - Triggers: when $User signs in or unlocks the PC"
     Write-Host "   - Runs as:  $User (unelevated)"
     Write-Host "   - Battery:  starts and keeps running on battery"
     Write-Host "`nYou can check it in Task Scheduler (taskschd.msc)."
@@ -1072,6 +1121,7 @@ function Invoke-Update {
         Write-Host "   Run a full install first:  install_agent.ps1"
         return $false
     }
+    Add-UnlockTrigger $targetUser
     if ($Pull) { Invoke-GitPull }
     $tag = $null
     if (Test-ReleaseMode) {
